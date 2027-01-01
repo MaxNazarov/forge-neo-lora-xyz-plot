@@ -19,6 +19,12 @@ AXIS_LORA = "LoRA"
 AXIS_STRENGTH = "LoRA strength"
 SEED_AXES = ("Seed", "Var. seed")
 
+STACK_OFF = "Off"
+STACK_ALL = "Singles + all together"
+STACK_BUILD = "Build up"
+STACK_EVERY = "Every combination"
+STACKING = (STACK_OFF, STACK_ALL, STACK_BUILD, STACK_EVERY)
+
 BASELINE_LABEL = "No LoRA"
 BASELINE = None  # axis value meaning "without LoRA"
 
@@ -30,6 +36,8 @@ BASELINE = None  # axis value meaning "without LoRA"
 _NUM = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))"
 RE_RANGE = re.compile(rf"{_NUM}\s*-\s*{_NUM}(?:\s*\(\s*{_NUM}\s*\))?")
 RE_RANGE_COUNT = re.compile(rf"{_NUM}\s*-\s*{_NUM}\s*\[\s*(\d+)\s*\]")
+# Pasted text often has a typographic minus or dash instead of "-".
+DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2212\ufe63\uff0d"), "-")
 
 
 def parse_numbers(text, integer=False) -> list:
@@ -42,7 +50,7 @@ def parse_numbers(text, integer=False) -> list:
     Raises ValueError with a readable message on bad input.
     """
     values = []
-    for token in (text or "").split(","):
+    for token in (text or "").translate(DASHES).split(","):
         token = token.strip()
         if not token:
             continue
@@ -147,12 +155,52 @@ class LoraInfo:
 
 
 # --------------------------------------------------------------------------
+# Stacks: the values of a LoRA axis, each a tuple of LoRAs applied together
+# --------------------------------------------------------------------------
+
+def stack_loras(loras, stacking=STACK_OFF) -> list:
+    if stacking not in STACKING:
+        raise ValueError(f"Unknown stacking choice '{stacking}'")
+    if stacking == STACK_OFF:
+        return [(lora,) for lora in loras]
+
+    # Files with the same name in different folders share a tag, so a stack would apply it twice.
+    unique = {}
+    for lora in loras:
+        unique.setdefault(lora.label, lora)
+    loras = tuple(unique.values())
+    n = len(loras)
+    if stacking == STACK_BUILD:
+        return [loras[:i] for i in range(1, n + 1)]
+    if stacking == STACK_ALL:
+        return [(lora,) for lora in loras] + ([loras] if n > 1 else [])
+    if 2 ** n - 1 > MAX_VALUES:
+        raise ValueError(f"'{STACK_EVERY}' supports up to {(MAX_VALUES + 1).bit_length() - 1} LoRAs, got {n}")
+    return [stack for size in range(1, n + 1) for stack in itertools.combinations(loras, size)]
+
+
+def stack_label(stack) -> str:
+    return " + ".join(lora.label for lora in stack)
+
+
+def short_stack_name(stack, room) -> str:
+    """A stack's name for file names, in at most `room` characters: long LoRA names are cut first."""
+    names = [lora.label for lora in stack]
+    longest = max(map(len, names))
+    for width in range(longest, min(longest, 4) - 1, -1):  # fewer than 4 characters per name says nothing
+        name = "+".join(n[:width] for n in names)
+        if len(name) <= room:
+            return name
+    return f"{len(names)} LoRAs"
+
+
+# --------------------------------------------------------------------------
 # Planning
 # --------------------------------------------------------------------------
 
 @dataclass
 class Axis:
-    """One resolved axis. LoRA values are LoraInfo, strengths are floats; None on either is the baseline."""
+    """One resolved axis. LoRA values are tuples of LoraInfo, strengths are floats; None on either is the baseline."""
     label: str
     values: list
     cost: float = 0.0
@@ -193,7 +241,7 @@ def cell_loras(axes, index, loras, fixed_strength) -> tuple:
         if axis.label in (AXIS_LORA, AXIS_STRENGTH) and value is BASELINE:
             return ()
         if axis.label == AXIS_LORA:
-            active = [value]
+            active = value
         elif axis.label == AXIS_STRENGTH:
             strength = value
     return tuple((lora, lora.preferred_weight if strength is None else strength) for lora in active)

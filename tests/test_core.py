@@ -17,6 +17,11 @@ class NumberTests(unittest.TestCase):
             ("0-1 [5]", [0, .25, .5, .75, 1]), ("-2-2 (+2)", [-2, 0, 2]), ("1-3", [1, 2, 3]), ("3-1", [3, 2, 1]), ("-1", [-1]), ("", [])]:
             self.assertEqual(core.parse_numbers(text), want, text)
 
+    def test_typographic_minus(self):
+        for text, want in [("\u22121", [-1]), ("\u22122, \u22121, 0, +1, +2", [-2, -1, 0, 1, 2]), ("\u22121\u20131 (+0.5)", [-1, -.5, 0, .5, 1]),
+                           ("\u22122\u20132 [5]", [-2, -1, 0, 1, 2])]:
+            self.assertEqual(core.parse_numbers(text), want, ascii(text))
+
     def test_integers(self):
         self.assertEqual(core.parse_numbers("20-30 (+5)", True), [20, 25, 30])
         self.assertEqual(core.parse_numbers("1-10 [4]", True), [1, 4, 7, 10])
@@ -45,9 +50,47 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(core.add_to_prompt("", "T", "Append"), "T")
 
 
+class StackTests(unittest.TestCase):
+    def names(self, loras, stacking):
+        return [core.stack_label(s) for s in core.stack_loras(loras, stacking)]
+
+    def test_values(self):
+        C = core.LoraInfo("c", "C", "C")
+        for stacking, want in [
+                (core.STACK_OFF, ["A", "B", "C"]), (core.STACK_ALL, ["A", "B", "C", "A + B + C"]), (core.STACK_BUILD, ["A", "A + B", "A + B + C"]),
+                (core.STACK_EVERY, ["A", "B", "C", "A + B", "A + C", "B + C", "A + B + C"])]:
+            self.assertEqual(self.names([A, B, C], stacking), want, stacking)
+            self.assertEqual(self.names([A], stacking), ["A"], stacking)
+            self.assertEqual(self.names([], stacking), [], stacking)
+        with self.assertRaises(ValueError):
+            core.stack_loras([A], "typo")
+
+    def test_same_file_name_counts_once_in_stacks(self):
+        other = core.LoraInfo("sub/a", "A", "A")
+        self.assertEqual(self.names([A, other, B], core.STACK_BUILD), ["A", "A + B"])
+        self.assertEqual(self.names([A, other], core.STACK_OFF), ["A", "A"])
+
+    def test_every_combination_limit(self):
+        loras = [core.LoraInfo(str(i), str(i), str(i)) for i in range(40)]
+        self.assertEqual(len(core.stack_loras(loras[:8], core.STACK_EVERY)), 255)
+        for n in (9, 40):
+            with self.assertRaisesRegex(ValueError, "up to 8 LoRAs"):
+                core.stack_loras(loras[:n], core.STACK_EVERY)
+
+    def test_short_name(self):
+        long = [core.LoraInfo(c, c * 60, c) for c in "xyz"]
+        self.assertEqual(core.short_stack_name((A, B), 80), "A+B")
+        self.assertEqual(core.short_stack_name((A, *long[:2]), 24), "A+" + "x" * 10 + "+" + "y" * 10)
+        self.assertEqual(core.short_stack_name(tuple(long) * 10, 80), "30 LoRAs")
+
+    def test_same_strength_for_each(self):
+        axes = [core.Axis("LoRA", [(A, B)]), core.Axis("LoRA strength", [.5]), NONE]
+        self.assertEqual(core.plan_jobs(axes, [A, B])[0][0].loras, ((A, .5), (B, .5)))
+
+
 class PlanTests(unittest.TestCase):
     def test_baseline_rendered_once_per_other_value(self):
-        axes = [core.Axis("LoRA", [A, B]), core.Axis("LoRA strength", [None, .5, 1.]), core.Axis("CFG Scale", [5., 7.])]
+        axes = [core.Axis("LoRA", [(A,), (B,)]), core.Axis("LoRA strength", [None, .5, 1.]), core.Axis("CFG Scale", [5., 7.])]
         jobs, cells = core.plan_jobs(axes, [A, B])
         self.assertEqual((len(jobs), len(cells)), (10, 12))
         self.assertEqual(cells[0, 0, 0], cells[1, 0, 0])
@@ -56,7 +99,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(core.plan_jobs(axes, [A, B], reuse=False)[0]), 12)
 
     def test_weights(self):
-        lora_only = [core.Axis("LoRA", [A, B]), NONE, NONE]
+        lora_only = [core.Axis("LoRA", [(A,), (B,)]), NONE, NONE]
         self.assertEqual([j.loras[0][1] for j in core.plan_jobs(lora_only, [A, B])[0]], [.8, 1.])
         self.assertEqual([j.loras[0][1] for j in core.plan_jobs(lora_only, [A, B], 0.)[0]], [0., 0.])
 
@@ -69,7 +112,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([j.index[0] for j in core.plan_jobs(axes, [])[0]], [0, 0, 1, 1])
 
     def test_seed_offsets_do_not_overlap(self):
-        axes = [core.Axis("Steps", [1, 2, 3]), core.Axis("LoRA", [None, A]), NONE]
+        axes = [core.Axis("Steps", [1, 2, 3]), core.Axis("LoRA", [None, (A,)]), NONE]
         jobs, _ = core.plan_jobs(axes, [A], vary=(True, True, False), seed_step=4)
         self.assertEqual(sorted(j.seed_offset for j in jobs), [0, 4, 8, 12, 16, 20])
 

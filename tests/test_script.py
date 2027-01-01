@@ -45,14 +45,14 @@ class ScriptTests(unittest.TestCase):
         (loras / "A.json").write_text('{"activation text": "trig", "preferred weight": 0.8}')
 
         self.state = types.SimpleNamespace(interrupted=False, skipped=False, stopping_generation=False)
-        self.calls, self.fail, self.interrupt_at = [], lambda p: False, None
+        self.calls, self.render_fails, self.interrupt_at = [], lambda p: False, None
         self.xyz = types.SimpleNamespace(AxisOption=AxisOption, str_permutations=lambda x: x, refresh_loading_params_for_xyz_grid=MagicMock(), axis_options=[
             AxisOption("Nothing", str, lambda *a: None), AxisOption("Seed", int, field("seed")), AxisOption("CFG Scale", float, field("cfg_scale")),
             AxisOption("Prompt S/R", str, replace), AxisOption("Sampler", str, field("sampler_name"), choices=lambda: ["Euler", "DPM"])])
 
         def process(p):
             self.calls.append(p)
-            if self.fail(p):
+            if self.render_fails(p):
                 raise RuntimeError("boom")
             if len(self.calls) == self.interrupt_at:
                 self.state.interrupted = True
@@ -116,6 +116,38 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(self.p.override_settings, {})
         self.xyz.refresh_loading_params_for_xyz_grid.assert_called_once()
 
+    def test_stacking(self):
+        self.run_script(stacking="Singles + all together", baseline=True)
+        self.assertEqual(len(self.calls), 7)  # 3 x 2 + one baseline
+        self.assertEqual({c.prompt for c in self.calls}, {
+            "cat", "<lora:A:0.5>, trig, cat", "<lora:A:1>, trig, cat", "<lora:B:0.5>, cat", "<lora:B:1>, cat",
+            "<lora:A:0.5>, trig, <lora:B:0.5>, cat", "<lora:A:1>, trig, <lora:B:1>, cat"})
+        self.assertEqual(self.grids[0][0][0], ["A", "B", "A + B"])
+        self.assertEqual(len(self.grids[0][1]), 9)
+        suffixes = [c.kwargs.get("suffix") for c in self.images.save_image.call_args_list]
+        self.assertIn("-A+B-Strength 0.5", suffixes)
+        self.assertEqual(suffixes.count("-No LoRA"), 1)
+
+    def test_stacking_file_name_keeps_strength(self):
+        folder = Path(self.mod.lora_dir)
+        names = ["x" * 70, "y" * 70]
+        for name in names:
+            (folder / f"{name}.safetensors").write_bytes(b"")
+        self.run_script(selected_loras=names, stacking="Build up")
+        suffix = [c.kwargs["suffix"] for c in self.images.save_image.call_args_list if "+" in c.kwargs.get("suffix", "")]
+        self.assertEqual(len(suffix), 2)
+        for s, strength in zip(sorted(suffix), ("0.5", "1")):
+            self.assertLessEqual(len(s), 101)
+            self.assertIn("xxx+yyy", s)
+            self.assertTrue(s.endswith(f"-Strength {strength}"), s)
+
+    def test_stacking_limit(self):
+        for i in range(9):
+            (Path(self.mod.lora_dir) / f"n{i}.safetensors").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "up to 8 LoRAs"):
+            self.run_script(selected_loras=[f"n{i}" for i in range(9)], stacking="Every combination")
+        self.assertEqual(self.calls, [])
+
     def test_baseline_label_does_not_name_a_lora(self):
         self.run_script(baseline=True)
         self.assertEqual([c.extra_generation_params["LoRA XYZ"] for c in self.calls].count("No LoRA"), 1)
@@ -151,7 +183,7 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual({c.seed for c in self.calls}, {-1})
 
     def test_failed_cell_is_black_and_rest_continues(self):
-        self.fail = lambda p: "<lora:B" in p.prompt
+        self.render_fails = lambda p: "<lora:B" in p.prompt
         out = self.run_script()
         self.assertEqual(len(self.calls), 4)
         self.assertEqual(self.grids[0][1][1, 0, 0].getpixel((0, 0)), (0, 0, 0))
@@ -159,7 +191,7 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(len(out.images), 3)
 
     def test_all_failed_raises(self):
-        self.fail = lambda p: True
+        self.render_fails = lambda p: True
         with self.assertRaisesRegex(RuntimeError, "boom"):
             self.run_script()
 
@@ -187,13 +219,25 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_describe_plan(self):
-        def describe(x, y, z, loras, baseline=False):
-            return self.script.describe_plan(*x, *y, *z, loras, "", baseline, False, False, False)
+        def describe(x, y, z, loras, baseline=False, stacking="Off", fixed=""):
+            return self.script.describe_plan(*x, *y, *z, loras, fixed, baseline, False, False, False, stacking)
         lora, strength = ("LoRA", "", []), ("LoRA strength", "0.5, 1", [])
         self.assertIn("**5 generations**", describe(lora, strength, NOTHING, ["A", "B"], True))
         self.assertIn("together", describe(strength, NOTHING, NOTHING, ["A", "B"]))
         self.assertIn("ignored", describe(("Seed", "1", []), NOTHING, NOTHING, ["A"], True))
         self.assertIn("⚠️", describe(lora, strength, NOTHING, []))
+        self.assertIn("**7 generations**", describe(lora, strength, NOTHING, ["A", "B"], True, "Every combination"))
+        self.assertIn("Stacking needs a LoRA axis", describe(strength, NOTHING, NOTHING, ["A", "B"], stacking="Build up"))
+        self.assertIn("preferred weight", describe(lora, NOTHING, NOTHING, ["A", "B"], stacking="Build up"))
+        self.assertNotIn("preferred weight", describe(lora, NOTHING, NOTHING, ["A", "B"], stacking="Build up", fixed="0.5"))
+        self.assertNotIn("preferred weight", describe(lora, strength, NOTHING, ["A", "B"], stacking="Build up"))
+
+    def test_reload_ui_picks_up_updated_core(self):
+        del self.mod.core.STACK_OFF  # an older core module, still in memory from before an update
+        spec = importlib.util.spec_from_file_location("lora_xyz_plot_reloaded", ROOT / "scripts" / "lora_xyz_plot.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.core.STACK_OFF, "Off")
 
     def test_directories(self):
         self.assertEqual(self.mod.get_directories(), ["/", "sub"])

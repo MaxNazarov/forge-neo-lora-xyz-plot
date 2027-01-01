@@ -25,10 +25,23 @@ A script for [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tre
 
 | Axes used | Result |
 |---|---|
-| LoRA + LoRA strength | each LoRA on its own, at each strength |
+| LoRA + LoRA strength | each LoRA on its own (or stacked, see below), at each strength |
 | LoRA only | each LoRA at **Strength when not on an axis**, or at its preferred weight if that is empty |
 | LoRA strength only | all ticked LoRAs **together**, at the same strength |
 | Neither | all ticked LoRAs together in every image. With none ticked, it works like the standard plot |
+
+### Stacking
+
+**Stacking** sets what the LoRA axis shows, so you can compare LoRAs on their own and on top of each other. With A, B and C ticked:
+
+| Choice | LoRA axis |
+|---|---|
+| Off | A, B, C |
+| Singles + all together | A, B, C, A + B + C |
+| Build up | A, A + B, A + B + C |
+| Every combination | A, B, C, A + B, A + C, B + C, A + B + C (up to 8 LoRAs) |
+
+Every LoRA in a stack gets the same full strength: A + B at 0.5 is A at 0.5 and B at 0.5. Stacks follow the order of the LoRA list. If strength isn't on an axis and **Strength when not on an axis** is empty, each LoRA uses its own preferred weight.
 
 ### Number values
 
@@ -37,6 +50,7 @@ A script for [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tre
 | `0.4, 0.7, 1.0` | a list |
 | `1-5` | a range in steps of 1 |
 | `0.2-1.0 (+0.2)` | a range with a step |
+| `-2, -1, 0, 1, 2` | negative strengths, for slider LoRAs |
 | `0-1 [5]` | a range split into 5 values |
 
 ## Options

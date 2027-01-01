@@ -9,6 +9,7 @@ LoRA helpers come from LoRA Strength Grid, based on "Lora Queue Helper" by Yinzo
 """
 import copy
 import gc
+import importlib
 import json
 import os
 import random
@@ -28,11 +29,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import lora_xyz_core as core  # noqa: E402
 
+importlib.reload(core)  # "Reload UI" reruns this file but would keep an older core in memory
+
 LOG_PREFIX = "[LoRA X/Y/Z Plot]"
 LORA_EXTENSIONS = (".safetensors", ".pt", ".ckpt")
 AXES = ("X", "Y", "Z")
 DEFAULT_TYPES = (core.AXIS_LORA, core.AXIS_STRENGTH, core.AXIS_NOTHING)
-NUMBERS_HELP = "0.4, 0.7, 1.0  |  0.2-1.0 (+0.2)  |  0-1 [5]"
+NUMBERS_HELP = "0.4, 0.7, 1.0  |  -2, -1, 0, 1, 2  |  0.2-1.0 (+0.2)  |  0-1 [5]"
+MAX_SUFFIX = 100  # characters of axis values in a file name
 FILL_SYMBOL = "\U0001f4d2"  # 📒
 
 lora_dir = Path(cmd_opts.lora_dir).resolve()
@@ -159,7 +163,7 @@ def parse_axis_values(xyz, option, text, picked) -> list:
     return [option.type(v) for v in values]
 
 
-def resolve_axes(xyz, options, axis_inputs, loras, baseline) -> list:
+def resolve_axes(xyz, options, axis_inputs, loras, baseline, stacking=core.STACK_OFF) -> list:
     """axis_inputs: three (type label, text, picked values) tuples."""
     labels = [label or core.AXIS_NOTHING for label, _, _ in axis_inputs]
     core.check_axes(labels, len(loras))
@@ -173,7 +177,7 @@ def resolve_axes(xyz, options, axis_inputs, loras, baseline) -> list:
         if label == core.AXIS_NOTHING:
             values = [0]
         elif label == core.AXIS_LORA:
-            values = list(loras)
+            values = core.stack_loras(loras, stacking)
         else:
             try:
                 values = parse_axis_values(xyz, option, text, picked)
@@ -203,7 +207,7 @@ def value_label(p, option, value) -> str:
     if option.label in (core.AXIS_LORA, core.AXIS_STRENGTH):
         if value is core.BASELINE:
             return core.BASELINE_LABEL
-        return value.label if option.label == core.AXIS_LORA else f"Strength {core.format_strength(value)}"
+        return core.stack_label(value) if option.label == core.AXIS_LORA else f"Strength {core.format_strength(value)}"
     return str(option.format_value(p, option, value))
 
 
@@ -317,6 +321,8 @@ class Script(scripts.Script):
             with gr.Row():
                 fixed_strength = gr.Textbox(label="Strength when not on an axis", placeholder="Empty = each LoRA's preferred weight", elem_id=self.elem_id("fixed_strength"))
                 tag_position = gr.Radio(label="LoRA tag position", choices=[core.POSITION_PREPEND, core.POSITION_APPEND], value=core.POSITION_PREPEND, elem_id=self.elem_id("tag_position"))
+            stacking = gr.Radio(label="Stacking", info="What the LoRA axis shows. LoRAs in a stack are applied together, each at the full strength.",
+                                choices=list(core.STACKING), value=core.STACK_OFF, elem_id=self.elem_id("stacking"))
             with gr.Row():
                 baseline = gr.Checkbox(label="Add baseline (no LoRA)", value=False, elem_id=self.elem_id("baseline"))
                 activation = gr.Checkbox(label="Add activation text", value=True, elem_id=self.elem_id("activation"))
@@ -358,7 +364,7 @@ class Script(scripts.Script):
         clear_loras_button.click(fn=lambda: gr.update(value=[]), outputs=[selected_loras], show_progress=False)
 
         axis_components = [c for row in axis_rows for c in row[:3]]
-        plan_inputs = [*axis_components, selected_loras, fixed_strength, baseline, *vary_seeds]
+        plan_inputs = [*axis_components, selected_loras, fixed_strength, baseline, *vary_seeds, stacking]
         for component in plan_inputs:
             component.change(fn=self.describe_plan, inputs=plan_inputs, outputs=[plan_info], show_progress=False)
 
@@ -377,16 +383,16 @@ class Script(scripts.Script):
             *axis_components,
             directories, selected_loras, fixed_strength, tag_position, baseline, activation,
             row_count, margin_size, draw_legend, include_images, include_sub_grids, name_files,
-            keep_random, *vary_seeds,
+            keep_random, *vary_seeds, stacking,
         ]
 
     def describe_plan(self, *args):
-        axis_args, (selected, fixed_strength, baseline, *vary) = args[:9], args[9:]
+        axis_args, (selected, fixed_strength, baseline, *vary, stacking) = args[:9], args[9:]
         inputs = [axis_args[i:i + 3] for i in range(0, 9, 3)]
         loras = [core.LoraInfo(path=name, label=name, tag_name=name) for name in selected or []]
         try:
             strength = parse_fixed_strength(fixed_strength)
-            axes = resolve_axes(self.xyz, self.options, inputs, loras, baseline)
+            axes = resolve_axes(self.xyz, self.options, inputs, loras, baseline, stacking)
         except Exception as e:
             return f"⚠️ {e}"
         jobs, _ = core.plan_jobs(axes, loras, strength, vary)
@@ -395,6 +401,11 @@ class Script(scripts.Script):
         labels = [axis.label for axis in axes]
         if loras and core.AXIS_LORA not in labels:
             text += f" {len(loras)} LoRAs are applied **together** in every image." if len(loras) > 1 else f" {loras[0].label} is applied in every image."
+        if stacking != core.STACK_OFF:
+            if core.AXIS_LORA not in labels:
+                text += " Stacking needs a LoRA axis and is ignored."
+            elif strength is None and core.AXIS_STRENGTH not in labels and len(loras) > 1:
+                text += " Each LoRA uses its own preferred weight, so strengths within a stack may differ."
         if baseline and core.baseline_axis(labels) is None:
             text += " The baseline needs a LoRA or LoRA strength axis and is ignored."
         return text
@@ -404,11 +415,11 @@ class Script(scripts.Script):
     def run(self, p, x_type, x_text, x_picked, y_type, y_text, y_picked, z_type, z_text, z_picked,
             directories, selected_loras, fixed_strength, tag_position, baseline, activation,
             row_count, margin_size, draw_legend, include_images, include_sub_grids, name_files,
-            keep_random, vary_x, vary_y, vary_z):
+            keep_random, vary_x, vary_y, vary_z, stacking=core.STACK_OFF):
         loras = [load_lora_info(path) for path in list_lora_files(directories) if path.stem in (selected_loras or [])]
         strength = parse_fixed_strength(fixed_strength)
         inputs = ((x_type, x_text, x_picked), (y_type, y_text, y_picked), (z_type, z_text, z_picked))
-        axes = resolve_axes(self.xyz, self.options, inputs, loras, baseline)
+        axes = resolve_axes(self.xyz, self.options, inputs, loras, baseline, stacking)
         options = [self.options[axis.label] for axis in axes]
         for axis, option in zip(axes, options):
             if option.confirm:
@@ -476,7 +487,7 @@ class Script(scripts.Script):
                 if grid_info is None and results[job_no]:
                     grid_info = self.make_grid_info(pc, axes, labels)
                 if save_manually and (opts.save_incomplete_images or not (state.interrupted or state.skipped)):
-                    suffix = "-" + images.sanitize_filename_part(job_label.replace(": ", "-").replace(", ", "-"))[:100] if job_label else ""
+                    suffix = self.file_suffix(axes, labels, job)
                     for img, info, prompt, seed in results[job_no]:
                         images.save_image(img, p.outpath_samples, "", seed, prompt, opts.samples_format, info=info, p=pc, suffix=suffix)
         finally:
@@ -529,6 +540,21 @@ class Script(scripts.Script):
             elif names[i]:
                 parts.append(names[i])
         return parts
+
+    @classmethod
+    def file_suffix(cls, axes, labels, job) -> str:
+        """Axis values of one render for its file name. Long stacks are shortened so the other values still fit."""
+        def clean(text):
+            return text.replace(": ", "-").replace(", ", "-")
+
+        parts = [clean(part) for part in cls.job_labels(axes, labels, job)]
+        stack = tuple(lora for lora, _ in job.loras)
+        stack_name = clean(core.stack_label(stack))
+        if len(stack) > 1 and stack_name in parts:  # absent when there is no LoRA axis
+            i = parts.index(stack_name)
+            room = MAX_SUFFIX - sum(len(part) + 1 for part in parts[:i] + parts[i + 1:])
+            parts[i] = clean(core.short_stack_name(stack, room))
+        return "-" + images.sanitize_filename_part("-".join(parts))[:MAX_SUFFIX] if parts else ""
 
     @staticmethod
     def copy_processing(p):
